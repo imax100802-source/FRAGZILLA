@@ -1,12 +1,13 @@
 'use strict';
 const http=require('node:http'), fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),zlib=require('node:zlib');
 const createSimulation=require('./simulation');
+const MAX_PLAYERS=4,MAX_GUESTS=MAX_PLAYERS-1;
 const rooms=new Map(), html=fs.readFileSync(path.join(__dirname,'index.html')), htmlGzip=zlib.gzipSync(html,{level:6});
 const token=()=>crypto.randomBytes(24).toString('hex'), clean=v=>String(v||'').replace(/[\x00-\x1f\x7f]/g,'').trim().slice(0,24)||'Игрок';
 const bots=v=>Math.max(0,Math.min(8,Math.floor(Number(v)||0))), color=v=>Math.max(0,Math.min(7,Math.floor(Number(v)||0)));
 const fail=(code,msg)=>{throw Object.assign(new Error(msg),{status:code});};
 function profile(m,p){if(p.name!==undefined)m.name=clean(p.name);if(p.colorIndex!==undefined)m.colorIndex=color(p.colorIndex);m.seen=Date.now();}
-function info(r,m){const members=[r.host,...r.guests];return {room:r.code,started:r.started,botCount:r.botCount,matchId:r.matchId,ready:m.ready,canStart:!r.started&&r.guests.length===1&&r.guests.every(g=>g.ready),members:members.map(({id,name,colorIndex,host,ready})=>({id,name,colorIndex,host,ready})),peers:r.guests.map(({id,name,colorIndex,ready})=>({id,name,colorIndex,ready}))};}
+function info(r,m){const members=[r.host,...r.guests];return {room:r.code,started:r.started,botCount:r.botCount,matchId:r.matchId,ready:m.ready,maxPlayers:MAX_PLAYERS,canStart:!r.started&&r.guests.length>=1&&r.guests.length<=MAX_GUESTS&&r.guests.every(g=>g.ready),members:members.map(({id,name,colorIndex,host,ready})=>({id,name,colorIndex,host,ready})),peers:r.guests.map(({id,name,colorIndex,ready})=>({id,name,colorIndex,ready}))};}
 function prune(r){if(!r.started){r.guests=r.guests.filter(g=>Date.now()-g.seen<45000);} }
 const keys=['KeyW','KeyS','KeyA','KeyD','ShiftLeft','ShiftRight','KeyC'],actions=new Set(['Space','Wheel','KeyQ','KeyE','KeyG','KeyR','Aim','Mouse0']);
 const moveEpoch=r=>r.state?String(r.state.matchId)+':'+String(r.state.round):'';
@@ -14,14 +15,14 @@ function cleanMoves(v){if(!Array.isArray(v))return [];return v.slice(-120).filte
 function cleanInput(v){v=v&&typeof v==='object'?v:{};return {yaw:Number.isFinite(v.yaw)?v.yaw%(2*Math.PI):0,pitch:Math.max(-1.15,Math.min(1.15,Number(v.pitch)||0)),keys:Object.fromEntries(keys.map(k=>[k,!!v.keys?.[k]])),shooting:!!v.shooting,aiming:!!v.aiming,shotCommands:!!v.shotCommands,viewSeq:Number.isFinite(v.viewSeq)?v.viewSeq:null,epoch:String(v.epoch||'').slice(0,40),moves:Array.isArray(v.moves)?cleanMoves(v.moves):undefined,actions:Array.isArray(v.actions)?v.actions.filter(a=>a&&Number.isSafeInteger(a.n)&&a.n>0&&actions.has(a.key)).slice(-100).map(a=>({n:a.n,key:a.key,...(a.key==='Mouse0'?{yaw:Number.isFinite(a.yaw)?a.yaw%(2*Math.PI):null,pitch:Number.isFinite(a.pitch)?Math.max(-1.15,Math.min(1.15,a.pitch)):null,aiming:!!a.aiming,viewSeq:Number.isFinite(a.viewSeq)?a.viewSeq:null}: {})})):[]};}
 function op(name,p){if(!p||typeof p!=='object')fail(400,'Некорректный запрос');if(name==='create'){if(rooms.size>=100)fail(503,'Сервер заполнен');let code;do{code=crypto.randomBytes(5).toString('hex').toUpperCase();}while(rooms.has(code));const host={id:'player',host:true,token:token(),ready:true,input:null,pending:[],moves:[],moveEpoch:''};profile(host,p);const r={code,host,guests:[],botCount:bots(p.botCount),started:false,state:null,matchId:0};rooms.set(code,r);return {...info(r,host),token:host.token,id:host.id};}
 const r=rooms.get(String(p.room||'').toUpperCase());if(!r)fail(404,'Комната не найдена. Попроси новую ссылку.');prune(r);
-if(name==='join'){if(r.started)fail(409,'Матч уже идёт');if(r.guests.length)fail(409,'Комната заполнена (2 игрока)');const m={id:'guest1',host:false,token:token(),ready:false,input:null,pending:[],moves:[],moveEpoch:'',seen:Date.now()};profile(m,p);r.guests.push(m);return {...info(r,m),id:m.id,token:m.token};}
+if(name==='join'){if(r.started)fail(409,'Матч уже идёт');if(r.guests.length>=MAX_GUESTS)fail(409,'Комната заполнена (4 игрока)');const id=Array.from({length:MAX_GUESTS},(_,i)=>'guest'+(i+1)).find(id=>!r.guests.some(g=>g.id===id));const m={id,host:false,token:token(),ready:false,input:null,pending:[],moves:[],moveEpoch:'',seen:Date.now()};profile(m,p);r.guests.push(m);return {...info(r,m),id:m.id,token:m.token};}
 const m=[r.host,...r.guests].find(x=>x.token===p.token);if(!m)fail(403,'Нет доступа к комнате');
 if(name==='leave'){if(m.host)rooms.delete(r.code);else if(!r.started)r.guests=r.guests.filter(g=>g!==m);else{m.input=null;m.pending=[];m.moves=[];m.seen=0;}return {ok:true};}
 profile(m,p);
 if(name==='ready'){if(m.host||r.started)fail(403,'Готовность доступна только гостю до матча');m.ready=!!p.ready;return info(r,m);}
 if(name==='start'||name==='rematch'){
  if(!m.host)fail(403,'Матч запускает только администратор');
- if(name==='start'&&(r.started||r.guests.length!==1||!r.guests.every(g=>g.ready)))fail(409,'Дождись готовности гостя');
+ if(name==='start'&&(r.started||r.guests.length<1||r.guests.length>MAX_GUESTS||!r.guests.every(g=>g.ready)))fail(409,'Дождись готовности всех гостей');
  if(name==='rematch'&&(!r.started||!r.state?.over))fail(409,'Матч ещё идёт');
  if([...rooms.values()].filter(x=>x!==r&&x.sim&&!x.state?.over).length>=Math.max(1,Number(process.env.MAX_ACTIVE_ROOMS)||1))fail(503,'Сервер занят, попробуй позже');
  r.botCount=bots(p.botCount??r.botCount);r.matchId++;r.sim=createSimulation([r.host,...r.guests],r.botCount,r.matchId);r.started=true;r.state=r.sim.snapshot();r.simTicks=0;r.rateAt=performance.now();r.rateHz=30;
@@ -42,7 +43,7 @@ setInterval(()=>{for(const [id,r] of rooms){if(Date.now()-r.host.seen>120000)roo
 const sockets=new Set(),MAX_FRAME=1024*1024;
 function wsFrame(opcode,body){body=Buffer.isBuffer(body)?body:Buffer.from(body);const n=body.length,head=Buffer.alloc(n<126?2:n<=65535?4:10);head[0]=0x80|opcode;if(n<126)head[1]=n;else if(n<=65535){head[1]=126;head.writeUInt16BE(n,2);}else{head[1]=127;head.writeBigUInt64BE(BigInt(n),2);}return Buffer.concat([head,body]);}
 function wsSend(c,msg){if(c.socket.destroyed)return;if(c.socket.writableLength>64*1024&&(msg.data?.state||msg.data?.wire))return;if(c.socket.writableLength>256*1024){c.socket.destroy();return;}c.socket.write(wsFrame(1,JSON.stringify(msg)));}
-// One simulation per room. Same authoritative state goes directly to both players.
+// One simulation per room. Same authoritative state goes directly to all human players.
 const wireFields={"actors":["id","name","x","z","floorY","jumpY","onGround","crouched","airTuck","yaw","pitch","health","killerName","killerWeapon","dead","down","gib","headshotDeath","weapon","grenades","grenadeMode","grenadePose","holstered","drawTime","helmet","vest","ammo","reserve","colorIndex","hitSerial","lastAction","lastMove","vy","hopCount","hopGroundAge","hopBuffer","hopBoost","hopLaunched","roundKills","kills","deaths","moveSpeed","fireCooldown","reloadTimer","wins"],"loot":["x","z","y","type","mag","reserve"],"projectiles":["owner","kind","x","y","z","vx","vy","vz","dx","dy","dz","travel","life","timer","resting","netId","shotId"],"sounds":["n","type","kind","pos","owner","shotId"]};
 function compactState(st){const copy={...st};for(const [k,fields] of Object.entries(wireFields))copy[k]=(st[k]||[]).map(row=>fields.map(f=>typeof row[f]==='number'&&!Number.isInteger(row[f])?Math.round(row[f]*100000)/100000:row[f]??null));return copy;}
 let tickAt=performance.now(),accumulator=0,publishCounter=0;
